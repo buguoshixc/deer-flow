@@ -138,6 +138,8 @@ def _is_remote_sandbox_provider_configured() -> bool:
         if isinstance(sandbox_use, str) and sandbox_use.strip() and not is_local_sandbox_use(sandbox_use):
             return True
     except Exception:
+        # Lightweight embeddings and tests may not have an app config loaded;
+        # fall through to the initialized-provider check below.
         pass
 
     initialized = get_initialized_sandbox_provider()
@@ -146,21 +148,14 @@ def _is_remote_sandbox_provider_configured() -> bool:
 
 def _needs_remote_sandbox_acquire(runtime: Runtime, image_path: str) -> bool:
     """Return True when ``view_image`` should acquire a remote sandbox on demand."""
-    from deerflow.sandbox.exceptions import SandboxRuntimeError
+    from deerflow.sandbox.local.local_sandbox_provider import LocalSandboxProvider
     from deerflow.sandbox.overwrite import unwrap_sandbox
+    from deerflow.sandbox.sandbox_provider import get_sandbox_provider
     from deerflow.sandbox.tools import (
         _reject_path_traversal,
-        get_thread_data,
         is_custom_mount_virtual_path,
-        resolve_and_validate_user_data_path,
-        validate_local_tool_path,
+        is_local_sandbox,
     )
-
-    state = getattr(runtime, "state", None) or {}
-    sandbox_state, _ = unwrap_sandbox(state.get("sandbox"))
-    sandbox_id = sandbox_state.get("sandbox_id") if isinstance(sandbox_state, dict) else None
-    if sandbox_id is not None:
-        return False
 
     try:
         _reject_path_traversal(image_path)
@@ -168,19 +163,27 @@ def _needs_remote_sandbox_acquire(runtime: Runtime, image_path: str) -> bool:
         return False
 
     if _is_user_data_image_virtual_path(image_path):
-        thread_data = get_thread_data(runtime)
-        try:
-            validate_local_tool_path(image_path, thread_data, read_only=True)
-            resolve_and_validate_user_data_path(image_path, thread_data)
-        except (PermissionError, SandboxRuntimeError):
-            return False
-    elif not is_custom_mount_virtual_path(image_path, require_host_exists=False):
+        # Uploads live in the thread's local directory, which a remote sandbox
+        # without a shared mount does not contain. Keep first-call reads local.
+        return False
+    if not is_custom_mount_virtual_path(image_path, require_host_exists=False):
         return False
 
     if Path(image_path).suffix.lower() not in IMAGE_EXTENSION_TO_MIME:
         return False
 
-    return _is_remote_sandbox_provider_configured()
+    state = getattr(runtime, "state", None) or {}
+    sandbox_state, _ = unwrap_sandbox(state.get("sandbox"))
+    sandbox_id = sandbox_state.get("sandbox_id") if isinstance(sandbox_state, dict) else None
+    if sandbox_id is None:
+        return _is_remote_sandbox_provider_configured()
+    if is_local_sandbox(runtime):
+        return False
+
+    provider = get_sandbox_provider()
+    if provider.get(sandbox_id) is not None:
+        return False
+    return not isinstance(provider, LocalSandboxProvider) or _is_remote_sandbox_provider_configured()
 
 
 def _capacity_error_result(runtime: Runtime, error: Exception, tool_call_id: str) -> Command:
@@ -241,6 +244,7 @@ def _view_image_authorized(
         SandboxRuntimeError,
     )
     from deerflow.sandbox.local.local_sandbox import LocalSandbox
+    from deerflow.sandbox.local.local_sandbox_provider import LocalSandboxProvider
     from deerflow.sandbox.overwrite import unwrap_sandbox
     from deerflow.sandbox.sandbox_provider import get_sandbox_provider
     from deerflow.sandbox.tools import (
@@ -260,7 +264,7 @@ def _view_image_authorized(
     sandbox_id = sandbox_state.get("sandbox_id") if isinstance(sandbox_state, dict) else None
     sandbox = preacquired_sandbox
     sandbox_looked_up = preacquired_sandbox is not None
-    if sandbox_id is None and sandbox is not None:
+    if sandbox is not None and (sandbox_id is None or acquired_on_demand):
         candidate_id = getattr(sandbox, "id", None)
         if isinstance(candidate_id, str) and candidate_id:
             sandbox_id = candidate_id
@@ -309,46 +313,55 @@ def _view_image_authorized(
                 {"messages": [ToolMessage(f"Error: {str(e)}", tool_call_id=tool_call_id)]},
             )
 
+    provider = None
     remote_provider_configured: bool | None = None
-    if sandbox is None and sandbox_id is None:
-        remote_provider_configured = _is_remote_sandbox_provider_configured()
-        if remote_provider_configured and expected_mime_type is not None:
-            try:
-                sandbox = ensure_sandbox_initialized(runtime)
-            except SandboxAuthorizationError:
-                raise
-            except SandboxCapacityExceededError as e:
-                return _capacity_error_result(runtime, e, tool_call_id)
-            except SandboxError as e:
-                return Command(
-                    update={"messages": [ToolMessage(f"Error: {e}", tool_call_id=tool_call_id, status="error")]},
-                )
-            except Exception as e:
-                return Command(
-                    update={
-                        "messages": [
-                            ToolMessage(
-                                f"Error: Unexpected error initializing sandbox: {_sanitize_image_error(e, thread_data)}",
-                                tool_call_id=tool_call_id,
-                                status="error",
-                            )
-                        ]
-                    },
-                )
-            sandbox_looked_up = True
-            acquired_on_demand = True
-            state = runtime.state or {}
-            sandbox_state, _ = unwrap_sandbox(state.get("sandbox"))
-            sandbox_id = sandbox_state.get("sandbox_id") if isinstance(sandbox_state, dict) else None
-            if sandbox_id is None:
-                candidate_id = getattr(sandbox, "id", None)
-                if isinstance(candidate_id, str) and candidate_id:
-                    sandbox_id = candidate_id
-
     if is_custom_mount_configured:
-        if not sandbox_looked_up:
-            sandbox = get_sandbox_provider().get(sandbox_id) if sandbox_id else None
+        if sandbox is None and sandbox_id is not None and not sandbox_looked_up:
+            provider = get_sandbox_provider()
+            sandbox = provider.get(sandbox_id)
             sandbox_looked_up = True
+        if sandbox is None and sandbox_id is None:
+            remote_provider_configured = _is_remote_sandbox_provider_configured()
+        if sandbox is None and expected_mime_type is not None:
+            if sandbox_id is not None and provider is None:
+                provider = get_sandbox_provider()
+            is_remote_custom_mount = (sandbox_id is None and bool(remote_provider_configured)) or (
+                sandbox_id is not None and not is_local_sandbox(runtime) and (not isinstance(provider, LocalSandboxProvider) or _is_remote_sandbox_provider_configured())
+            )
+            if is_remote_custom_mount:
+                try:
+                    sandbox = ensure_sandbox_initialized(runtime)
+                except SandboxAuthorizationError:
+                    raise
+                except SandboxCapacityExceededError as e:
+                    return _capacity_error_result(runtime, e, tool_call_id)
+                except SandboxError as e:
+                    return Command(
+                        update={"messages": [ToolMessage(f"Error: {e}", tool_call_id=tool_call_id, status="error")]},
+                    )
+                except Exception as e:
+                    return Command(
+                        update={
+                            "messages": [
+                                ToolMessage(
+                                    f"Error: Unexpected error initializing sandbox: {_sanitize_image_error(e, thread_data)}",
+                                    tool_call_id=tool_call_id,
+                                    status="error",
+                                )
+                            ]
+                        },
+                    )
+                sandbox_looked_up = True
+                acquired_on_demand = True
+                state = runtime.state or {}
+                sandbox_state, _ = unwrap_sandbox(state.get("sandbox"))
+                sandbox_id = sandbox_state.get("sandbox_id") if isinstance(sandbox_state, dict) else None
+                if sandbox_id is None:
+                    candidate_id = getattr(sandbox, "id", None)
+                    if isinstance(candidate_id, str) and candidate_id:
+                        sandbox_id = candidate_id
+                actual_path = ""
+
         is_remote_sandbox = (sandbox is not None and not isinstance(sandbox, LocalSandbox)) or (sandbox is None and ((bool(sandbox_id) and not is_local_sandbox(runtime)) or (sandbox_id is None and bool(remote_provider_configured))))
         if is_remote_sandbox:
             # Remote/container sandboxes own their own mount table and symlink
@@ -424,7 +437,7 @@ def _view_image_authorized(
                 return _missing_result()
             else:
                 return _result(
-                    {"messages": [ToolMessage(f"Error reading image file: {_sanitize_image_error(e, thread_data)}", tool_call_id=tool_call_id)]},
+                    {"messages": [ToolMessage(f"Error reading image file: {_sanitize_image_error(e, thread_data)}", tool_call_id=tool_call_id, status="error")]},
                 )
         image_size = len(image_data)
     else:
@@ -458,7 +471,7 @@ def _view_image_authorized(
             return _missing_result()
         except Exception as e:
             return _result(
-                {"messages": [ToolMessage(f"Error reading image file: {_sanitize_image_error(e, thread_data)}", tool_call_id=tool_call_id)]},
+                {"messages": [ToolMessage(f"Error reading image file: {_sanitize_image_error(e, thread_data)}", tool_call_id=tool_call_id, status="error")]},
             )
 
         if len(image_data) != image_size:
